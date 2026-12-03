@@ -2,7 +2,7 @@
 """Prepared source state for layerwise sparse cache retrieval."""
 
 # Standard
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Optional
 
@@ -58,6 +58,14 @@ class PreparedSparseSource:
         default_factory=tuple
     )
     compact_transfer_metadata: Optional[dict] = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    # CPU virtual addresses for compact imports and source-owned pinned-copy
+    # descriptors. Their lifetime follows the existing graph source lease.
+    host_dma_pointer_loader: Optional[Callable[[], torch.Tensor]] = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    host_dma_descriptors: Optional[dict] = field(
         default=None, init=False, repr=False, compare=False
     )
 

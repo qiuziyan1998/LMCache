@@ -96,6 +96,17 @@ def imported(importer, reply):
     )
 
 
+def test_host_dma_compact_rows_use_cpu_mapping_for_page_and_flat_packets():
+    importer, reply, _ = fixture(base=2**63)
+    source = imported(importer, reply)[0]
+    importer.mapping.tensor = torch.empty(256, dtype=torch.uint8)
+    rows = source.host_dma_pointer_loader()
+    assert rows.tolist() == [
+        [importer.mapping.tensor.data_ptr() + offset for offset in offsets]
+        for offsets in ((64, 192), (96, 128))
+    ]
+
+
 def test_local_cpu_only_worker_binds_layout_without_remote_reader(monkeypatch):
     from lmcache.v1.rpc import storage_layout
 

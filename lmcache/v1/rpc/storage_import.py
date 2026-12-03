@@ -481,6 +481,19 @@ class CompactSourceImporter:
                         manifest, layers
                     ),
                 )
+                if manifest.group_id == 0:
+                    # Keep the validated geometry, materialize CPU virtual
+                    # addresses only if a host DMA consumer binds this source.
+                    def load_host_rows(
+                        manifest=manifest, mapping=self.mapping, layers=layers
+                    ):
+                        return source_pointer_table(
+                            manifest, mapping.tensor.data_ptr(), layers
+                        )
+
+                    object.__setattr__(
+                        source, "host_dma_pointer_loader", load_host_rows
+                    )
                 sources[manifest.group_id] = source
                 with self._lock:
                     self._certificates[id(source.binding_token)] = (
