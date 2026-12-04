@@ -2422,7 +2422,9 @@ class LMCacheConnectorV1Impl:
                     raise ValueError("Invalid decoder DCP cache geometry")
                 self._dsa_dcp_size = dcp_size
                 from vllm.v1.core.dsa_shared_pool import (
-                    dsa_scratch_blocks_for_topk, dsa_shared_block_layout,
+                    dsa_scratch_blocks_for_topk,
+                    dsa_scratch_multiplier,
+                    dsa_shared_block_layout,
                 )
 
                 bundle = dsa_shared_block_layout(latent_spec, indexer_spec).latent_blocks_per_bundle
@@ -2433,8 +2435,10 @@ class LMCacheConnectorV1Impl:
                 self._dsa_dcp_live_origin = cdiv(scratch, bundle) * bundle
                 from lmcache.integration.vllm.dcp import DcpColdLoadGeometry
 
+                # Ring storage shifts the live table. Keep the dense cold-load cutoff.
+                dense_blocks = cdiv(scratch // dsa_scratch_multiplier(), bundle) * bundle
                 self._dsa_dcp_cold_geometry = DcpColdLoadGeometry(
-                    self._dsa_dcp_live_origin * latent_spec.block_size * dcp_size,
+                    dense_blocks * latent_spec.block_size * dcp_size,
                     vllm_config.model_config.max_model_len,
                     kv_cache_config.dsa_num_speculative_tokens,
                 )
@@ -2643,6 +2647,10 @@ class LMCacheConnectorV1Impl:
             (1 + max(int(getattr(vllm_config, "num_speculative_tokens", 0)), 0))
             * dsa_topk
         )
+        if dsa_topk and os.getenv("VLLM_ASCEND_SFA_PREFETCH_TYPE") == "3":
+            from vllm.v1.core.dsa_shared_pool import dsa_scratch_multiplier
+
+            self._dsa_scratch_capacity *= dsa_scratch_multiplier()
         # This threshold only selects the connector's KV loading/residency
         # policy. It does not select the attention kernel: SFA attention remains
         # sparse for both policies. 0 (default, unset or "0") disables the
