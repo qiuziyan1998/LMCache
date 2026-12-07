@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Startup sizing uses registered layouts, before Ascend detects device layout."""
+"""Shared CPU slab sizing before and after KV group registration."""
 
 # Standard
 from types import SimpleNamespace
@@ -91,8 +91,11 @@ def test_group1_counts_physical_owners_and_scale_bytes(policy, direct):
     assert estimate["one_max_request_bytes"] == expected
 
 
-def test_real_capacity_limit_and_chunk_rounding_remain():
+@pytest.mark.parametrize("registered", [False, True])
+def test_real_capacity_limit_and_chunk_rounding_remain(registered: bool) -> None:
     engine = make_engine()
+    if not registered:
+        engine.metadata.kv_layer_groups_manager.kv_layer_groups.clear()
     engine.config.max_local_cpu_size = 88.875
     engine._report_shared_cpu_sparse_capacity_sanity()
     engine.metadata.max_model_len = 1048577
@@ -103,8 +106,34 @@ def test_real_capacity_limit_and_chunk_rounding_remain():
     assert estimate["one_max_request_bytes"] == 1025 * 93192192
 
 
-def test_unregistered_layout_preserves_legacy_estimation():
+@pytest.mark.parametrize("latent_layers", [79, 78])
+def test_unregistered_mla_uses_physical_latent_layers(latent_layers: int) -> None:
     engine = make_engine()
+    engine.metadata.kv_layer_groups_manager.kv_layer_groups.clear()
+    engine.metadata.runtime_kv_group_layer_counts = (latent_layers, 22)
+    engine._report_shared_cpu_sparse_capacity_sanity()
+    estimate = engine.config.extra_config["shared_cpu_sparse_startup_capacity_estimate"]
+    assert estimate["kv_groups"] == [0]
+    assert estimate["bytes_per_chunk_all_layers"] == latent_layers * 1024 * 576 * 2
+    assert estimate["one_max_request_bytes"] == latent_layers * 1048576 * 576 * 2
+    assert estimate["max_full_length_requests"] == 1
+
+
+@pytest.mark.parametrize("direct", [False, True])
+def test_unregistered_c8_index_is_charged_only_if_materialized(direct: bool) -> None:
+    engine = make_engine(direct=direct)
+    engine.metadata.kv_layer_groups_manager.kv_layer_groups.clear()
+    engine.metadata.indexer_c8_layout = IndexerC8Layout()
+    engine._report_shared_cpu_sparse_capacity_sanity()
+    estimate = engine.config.extra_config["shared_cpu_sparse_startup_capacity_estimate"]
+    assert estimate["kv_groups"] == ([0] if direct else [0, 1])
+    index_bytes = 0 if direct else 22 * (128 + 2)
+    assert estimate["one_max_request_bytes"] == 1048576 * (79 * 576 * 2 + index_bytes)
+
+
+def test_unregistered_single_group_preserves_connector_estimate() -> None:
+    engine = make_engine()
+    engine.dsa_two_groups = False
     engine.metadata.kv_layer_groups_manager.kv_layer_groups.clear()
     with pytest.raises(ValueError, match="one maximum request cannot fit"):
         engine._report_shared_cpu_sparse_capacity_sanity()

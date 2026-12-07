@@ -369,10 +369,8 @@ class LMCacheEngine(CPUCacheOperations):
                 self.fmt = MemoryFormat.KV_T2D
         if metadata.use_mla:
             self.fmt = MemoryFormat.KV_MLA_LATENT_FMT
-        # DSA index KV-group shapes are registered by the vLLM adapter after
-        # the engine is constructed.  Run the capacity check from post_init,
-        # once all KV groups are available, but still before StorageManager
-        # allocates the shared-memory slab.
+        # Prefill checks the registered KV layout in post_init. The decoder
+        # checks its shared CPU slab here, before the adapter registers KV groups.
         self._shared_cpu_sparse_capacity_sanity_pending = self._layerwise_prefill_p_node
         if not self._layerwise_prefill_p_node:
             self._report_shared_cpu_sparse_capacity_sanity()
@@ -842,10 +840,18 @@ class LMCacheEngine(CPUCacheOperations):
         )
 
     def _estimate_shared_cpu_chunk_bytes_per_layer(self, kv_group: int) -> int:
-        return self._estimate_shared_cpu_bytes_per_layer(
-            kv_group,
-            int(self.config.chunk_size),
-        )
+        chunk_size = int(self.config.chunk_size)
+        if (
+            kv_group == 0
+            and self.dsa_two_groups
+            and getattr(self.metadata, "use_mla", False)
+        ):
+            # Before group registration, the connector can report separate K/V
+            # planes. The model already specifies the packed latent/RoPE layout.
+            _, planes, _, heads, head_size = self.metadata.kv_shape
+            elements = planes * chunk_size * heads * head_size
+            return elements * self._shared_cpu_dtype_for_kv_group(kv_group).itemsize
+        return self._estimate_shared_cpu_bytes_per_layer(kv_group, chunk_size)
 
     def _report_shared_cpu_sparse_capacity_sanity(self) -> None:
         if not (
@@ -906,7 +912,7 @@ class LMCacheEngine(CPUCacheOperations):
                 for kv_group in kv_groups
             )
         else:
-            # Preserve the legacy path for callers without registered groups.
+            # Size each unregistered group using its physical layer count.
             bytes_per_chunk_all_layers = sum(
                 self._estimate_shared_cpu_chunk_bytes_per_layer(kv_group)
                 * self.num_layers_for_group(kv_group)
