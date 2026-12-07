@@ -494,6 +494,36 @@ def ordinary_layerwise_load(
         terminal.set_result(None)
 
 
+def preload_rows(
+    start: int,
+    end: int,
+    block: int,
+    world: int,
+    rank: int,
+    first_block: int,
+    shift: int = 0,
+):
+    """Build owned suffix addresses once on the cold worker for every layer."""
+    if not (0 <= start <= end and block > 0 and 0 <= rank < world and first_block > 0):
+        raise ValueError("Invalid Group-0 preload range or destination")
+    if world == 1:
+        first = first_block * block + (start + shift) % block
+        return (
+            torch.arange(start, end, dtype=torch.int32, device="cpu"),
+            torch.arange(first, first + end - start, dtype=torch.long, device="cpu"),
+        )
+    span = block * world
+
+    def owned(n):
+        whole, tail = divmod(n, span)
+        return whole * block + min(block, max(0, tail - rank * block))
+
+    local = torch.arange(owned(start), owned(end), dtype=torch.long, device="cpu")
+    ids = ((local // block * world + rank) * block + local % block).int()
+    slots = local + (first_block - start // span) * block
+    return ids, slots
+
+
 def load_prepared_dense_source(
     adapter: Any, source: Any, plan: dict[str, Any], group: int, start: int = 0
 ) -> Any:
@@ -502,12 +532,33 @@ def load_prepared_dense_source(
     connector = engine.gpu_connector
     request = plan["request"]
     dcp_load = getattr(request, "dsa_dcp_load", None) if group == 0 else None
+    tail = (
+        getattr(getattr(request, "load_spec", None), "dsa_preload_offset", None)
+        if group == 0
+        else None
+    )
     lease = source.owner_lease
     if lease is None and (
-        dcp_load is None or getattr(engine, "storage_process", None) is not None
+        (dcp_load is None and tail is None)
+        or getattr(engine, "storage_process", None) is not None
     ):
         raise ValueError("Prepared process restore requires a source lease")
-    if dcp_load is not None:
+    if tail is not None:
+        spec = request.load_spec
+        if plan["token_count"] != source.total_tokens:
+            raise ValueError("Preload source does not cover the admitted prompt")
+        selected, local_slots = preload_rows(
+            tail,
+            plan["token_count"],
+            adapter._block_size,
+            spec.dsa_preload_world_size,
+            plan.get("dsa_preload_rank", 0),
+            spec.dsa_preload_base_block,
+            spec.dsa_preload_shift,
+        )
+        if not selected.numel():
+            return None
+    elif dcp_load is not None:
         mask = plan["token_mask"]
         if mask.numel() != plan["token_count"] or mask.numel() != source.total_tokens:
             raise ValueError("DCP restore source and mask must cover the same prefix")
@@ -521,7 +572,7 @@ def load_prepared_dense_source(
         if held is not None:
             held.mark_imported()
         with torch.npu.stream(connector.load_stream):
-            if dcp_load is not None:
+            if dcp_load is not None or tail is not None:
                 slots = connector.stage_dense_load_tensor(local_slots, dtype=torch.long)
                 ids = connector.stage_dense_load_tensor(selected, dtype=torch.int32)
                 counts = connector.stage_dense_load_tensor(
@@ -800,6 +851,8 @@ def run_cold(
         if resident:
             load_prepared_dense_source(adapter, sources[0], plan, 0)
             state.dense_prefix_resident_tokens = plan["token_count"]
+        elif getattr(request.load_spec, "dsa_preload_offset", None) is not None:
+            load_prepared_dense_source(adapter, sources[0], plan, 0)
         mark("resident_load_ms", "indexer_wait")
         prepare_host = getattr(adapter, "prepare_sparse_host_source", None)
         if not resident and prepare_host is not None:

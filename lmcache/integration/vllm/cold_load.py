@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 
 class _ColdLoadOptionalFields(TypedDict, total=False):
     dsa_dcp_rank: int
+    dsa_preload_rank: int
     indexer_source_owners: tuple[Any, ...]
     chunk_plan: Callable[[], tuple[tuple[int, int, Any], ...]]
 

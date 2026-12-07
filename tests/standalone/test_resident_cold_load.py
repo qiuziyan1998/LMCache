@@ -149,6 +149,56 @@ def test_short_full_hit_uses_resident_cold_admission(length, role, capable):
         assert not getattr(spec, "dsa_cold_compact_load", False)
 
 
+@pytest.mark.parametrize("world", [1, 4])
+@pytest.mark.parametrize("length,output,partial,cutoff", [
+    (2048, 128, 0, 0), (16000, 128, 0, 7808), (16384, 256, 0, 8192),
+    (16000, 257, 0, None), (16000, None, 0, None), (16000, 128, 128, None),
+])
+def test_fixed_tail_preload_admission(world, length, output, partial, cutoff):
+    tokens = [1] * length
+    request = NS(
+        request_id="r",
+        num_tokens=length,
+        prompt_token_ids=tokens,
+        all_token_ids=tokens,
+        max_tokens=output,
+        num_preemptions=0,
+        status="waiting",
+    )
+    adapter = NS(
+        _dsa_preload=(8192, 256),
+        kv_role="kv_both",
+        _dsa_dcp_size=world if world > 1 else None,
+        config=NS(
+            pd_role="receiver",
+            min_retrieve_tokens=0,
+            dsa_group1_load_mode="p2p_preferred",
+        ),
+        lookup_client=NS(lookup_cache=lambda **kw: length - partial),
+        _cold_perf_lookup_started={},
+        _lmcache_chunk_size=1024,
+        _block_size=128,
+        _dsa_scratch_capacity=6144,
+        _dsa_kv_policy_threshold=32768,
+        enable_sparse_attention=True,
+        supports_dsa_cold_compact_load=lambda: True,
+        load_specs={},
+        _requests_priority={},
+    )
+    matched = method("get_num_new_matched_tokens", cdiv=lambda a, b: (a+b-1)//b,
+                     LoadSpec=NS)(adapter, request, 0)
+    spec = adapter.load_specs["r"]
+    assert matched == length - (partial or 1)
+    assert (
+        getattr(spec, "dsa_preload_offset", None)
+        == request.dsa_preload_offset
+        == cutoff
+    )
+    if cutoff is not None:
+        assert spec.dsa_cold_compact_load and spec.dsa_remap_frontier == length - 1
+        assert spec.dsa_cold_resume_computed_end == length - 1
+
+
 @pytest.fixture
 def no_cyclic_gc():
     enabled = gc.isenabled()
@@ -725,6 +775,72 @@ def test_resident_metadata_covers_full_hit_in_both_groups(length, dcp_size):
             build(adapter, request, (latent, [0, *indexer[1:]]), spec)
     with pytest.raises(ValueError, match="complete latent"):
         build(adapter, request, (latent[:-1], indexer), spec)
+
+
+@pytest.mark.parametrize("world", [1, 4])
+@pytest.mark.parametrize("ring, length", [(6144, 16384), (8192, 16000), (8192, 2048)])
+def test_preload_cold_metadata_targets_the_allocated_tail(world, ring, length):
+    from lmcache.integration.vllm.storage_process import preload_rows
+
+    block, offset = 128, max(0, length - 8192)
+    span = block * world
+    ring_pages = (ring + block - 1) // block
+    origin = ring_pages if world > 1 else 0
+    shift = 0 if origin else max(0, ring_pages * block - offset)
+    first = origin + (offset + shift) // span
+    last = origin + (length + 256 + shift + span - 1) // span
+    latent = [
+        *range(1, ring_pages + 1),
+        *([0] * (first - ring_pages)),
+        *range(1 + ring_pages, 1 + ring_pages + last - first),
+    ]
+    indexer = list(range(200, 200 + (length + block - 1) // block))
+    cdiv = lambda x, y: (x + y - 1) // y
+    build = method(
+        "_build_dsa_cold_compact_meta",
+        cdiv=cdiv,
+        ReqMeta=NS,
+        _split_kv_group_block_ids=lambda blocks: blocks,
+        torch=torch,
+        _build_slot_mapping=method(
+            "_build_slot_mapping", torch=torch, utils=NS(cdiv=cdiv)
+        ),
+        _live_split_source_dp_rank=lambda *a: None,
+    )
+    adapter = NS(
+        _block_size=block,
+        _dsa_scratch_capacity=ring,
+        _dsa_dcp_live_origin=origin,
+        _dsa_dcp_size=(world if world > 1 else None),
+        _group1_p2p_preferred=lambda: False,
+        _vllm_config=NS(parallel_config=NS(tensor_parallel_size=4)),
+    )
+    spec = NS(
+        lmcache_cached_tokens=length,
+        dsa_preload_offset=offset,
+        dsa_committed_end=length,
+        dsa_remap_frontier=length - 1,
+    )
+    request = NS(
+        request_id="r", all_token_ids=list(range(length)), sampling_params=None
+    )
+    meta = build(adapter, request, (latent, indexer), spec)
+    assert meta.load_spec.dsa_preload_base_block == ring_pages + 1
+    assert spec.dsa_preload_shift == shift and spec.dsa_preload_world_size == world
+    seen = []
+    for rank in range(world):
+        ids, slots = preload_rows(
+            offset, length, block, world, rank, spec.dsa_preload_base_block, shift
+        )
+        assert [
+            latent[origin + (t + shift) // span] * block + (t + shift) % block
+            for t in ids.tolist()
+        ] == slots.tolist()
+        seen.extend(ids.tolist())
+    assert sorted(seen) == list(range(offset, length))
+    latent[first] = 0
+    with pytest.raises(ValueError, match="Group-0 preload reservation"):
+        build(adapter, request, (latent, indexer), spec)
 
 
 def test_resident_slot_setup_failure_reaches_shared_error_envelope():
