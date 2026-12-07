@@ -8307,9 +8307,13 @@ class LMCacheConnectorV1Impl:
             process_storage = getattr(self.lmcache_engine, "storage_process", None)
             if process_storage is not None and (
                 not request.is_sparse_decode
-                or self._prepared_sparse_source(
-                    self._worker_retrieve_state.get(request.req_id), 0, token_count
-                ) is None
+                or (
+                    # A validated warm reference can use a longer prepared source.
+                    sparse_bound_state is None
+                    and self._prepared_sparse_source(
+                        self._worker_retrieve_state.get(request.req_id), 0, token_count
+                    ) is None
+                )
             ):
                 from lmcache.integration.vllm.storage_process import ordinary_layerwise_load
 

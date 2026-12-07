@@ -4778,7 +4778,10 @@ class TestWorkerRetrieveState:
                 SimpleNamespace(attn_metadata=SimpleNamespace())
             )
 
-    def test_sparse_warm_ref_reuses_worker_metadata(self):
+    @pytest.mark.parametrize(
+        "dcp_rank", [None, 0, 1], ids=["local", "process-owner", "process-nonowner"]
+    )
+    def test_sparse_warm_ref_reuses_worker_metadata(self, dcp_rank: int | None) -> None:
         req = make_sparse_req_meta("req-1", token_count=256)
         req.load_spec.vllm_cached_tokens = 128
         req.token_ids = []
@@ -4794,7 +4797,9 @@ class TestWorkerRetrieveState:
             slot_mapping=torch.arange(256, dtype=torch.long),
             decode_ret_mask=ret_mask,
         )
-        impl, _, _ = make_worker_connector([req], use_layerwise=True)
+        impl, _, engine = make_worker_connector([req], use_layerwise=True)
+        impl._layerwise_prefill_p_node = False
+        impl._lmcache_chunk_size = 512
         impl.config.dsa_two_groups = False
         impl.num_layers = 1
         impl._refresh_kvcaches_list()
@@ -4806,22 +4811,11 @@ class TestWorkerRetrieveState:
             update_interval_vllm_hit_tokens=lambda *_args: None,
             update_interval_prompt_tokens=lambda *_args: None,
         )
-        calls = []
-
-        class _FakeEngine:
-            enable_shared_cpu_cache = False
-
-            def retrieve_layer_head_token_wise(self, tokens, mask, **kwargs):
-                calls.append((tokens, mask, kwargs))
-
-                def _retriever():
-                    yield kwargs.get("ret_mask")
-                    while True:
-                        yield kwargs.get("ret_mask")
-
-                return _retriever()
-
-        impl.lmcache_engine = _FakeEngine()
+        engine.retrieve_layer_head_token_wise = MagicMock(
+            return_value=(ret_mask for _ in range(2))
+        )
+        engine.enable_shared_cpu_cache = False
+        impl.lmcache_engine = engine
         impl._publish_worker_retrieve_state(
             state,
             req,
@@ -4829,10 +4823,23 @@ class TestWorkerRetrieveState:
             metadata_warm=True,
             token_count=512,
         )
+        if dcp_rank is not None:
+            # The worker's Group-1 load completed before this queued reference.
+            req.dcp_indexer_owner = 0
+            req.dcp_allocation_epoch = 7
+            state.dcp_indexer_ready_epoch = req.dcp_allocation_epoch
+            state.indexer_npu_resident = dcp_rank == req.dcp_indexer_owner
+            state.shared_request_active = True
+            impl.config.dsa_two_groups = True
+            engine.enable_shared_cpu_cache = True
+            engine.storage_process = object()
 
         impl.start_load_kv(SimpleNamespace(attn_metadata=SimpleNamespace()))
 
-        tokens, mask, kwargs = calls[0]
+        engine.retrieve_layer_head_token_wise.assert_called_once()
+        (tokens, mask), kwargs = engine.retrieve_layer_head_token_wise.call_args
+        assert kwargs["kv_group"] == 0
+        assert kwargs["prepared_sparse_source"] is state.prepared_sparse_sources[0]
         assert tokens == []
         assert mask is None
         assert kwargs["slot_mapping"] is state.slot_mapping
