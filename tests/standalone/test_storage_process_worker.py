@@ -12,6 +12,7 @@ from queue import Queue
 from threading import Barrier
 from types import MethodType, ModuleType, SimpleNamespace as NS
 from typing import Any
+import os
 import sys
 
 import msgspec
@@ -243,13 +244,15 @@ def test_dcp_scheduler_metadata_follows_the_allocated_layout(
         # Exercise the deployed Ascend graph classifier, not a test-only oracle.
         ascend = path.parents[4] / "vllm-ascend/vllm_ascend"
         route_ns = {
-            "Enum": Enum, "dataclass": dataclass, "np": np,
+            "Enum": Enum, "dataclass": dataclass, "np": np, "os": os,
             "sfa_full_graph_enabled": lambda _: True,
             "unwrap_staged_sfa_connector_metadata": lambda metadata: metadata,
             "CUDAGraphMode": NS(PIECEWISE="piecewise"),
         }
         loaded(path.parents[4] / "vllm/vllm/forward_context.py",
                "BatchDescriptor", route_ns)
+        loaded(path.parents[4] / "vllm/vllm/v1/core/dsa_shared_pool.py",
+               "dsa_scratch_multiplier", route_ns)
         for name in ("StagedSFAQueryProfile", "StagedSFAGraphKey"):
             loaded(ascend / "ascend_forward_context.py", name, route_ns)
         for name in (
@@ -724,6 +727,8 @@ def test_cold_load_optional_resident_flag_on_active_and_passive_ranks(
     queue = Queue()
     for rank in (0, 1):
         adapter, plan, calls, _ = setup(definitions, rank=rank, queue=queue)
+        prepared = []
+        adapter.prepare_sparse_host_source = prepared.append
         spec = plan["request"].load_spec
         if resident is None:
             assert not hasattr(spec, "dsa_cold_resident_load")
@@ -743,6 +748,9 @@ def test_cold_load_optional_resident_flag_on_active_and_passive_ranks(
             )
             assert plan["latent_shared_ready"].done()
             assert state.prepared_sparse_sources[0].owner_lease.is_valid()
+            assert len(prepared) == (0 if resident else 1)
+            if prepared:
+                assert prepared[0] is state.prepared_sparse_sources[0]
         finally:
             worker.release_sources(state, adapter.lmcache_engine)
         assert adapter.lmcache_engine.compact_source_importer.sources_drained()
@@ -751,21 +759,41 @@ def test_cold_load_optional_resident_flag_on_active_and_passive_ranks(
 def test_ready_cpu_job_does_not_publish_before_entire_predecessor(definitions):
     adapter, plan, _, _ = setup(definitions)
     worker.submit_prepare(adapter, plan)
-    previous = Future()
+    previous, indexer, host_ready = Future(), Future(), Future()
+    adapter.prepare_sparse_host_source = host_ready.set_result
     with ThreadPoolExecutor(1) as executor:
-        job = executor.submit(
-            worker.run_cold, adapter, plan, None, complete(), previous
-        )
-        assert not job.done()
-        assert not plan["latent_shared_ready"].done()
-        previous.set_result(None)
+        job = executor.submit(worker.run_cold, adapter, plan, None, indexer, previous)
+        try:
+            assert not host_ready.done() and not plan["latent_shared_ready"].done()
+            previous.set_result(None)
+            source = host_ready.result(3)
+            assert plan["latent_shared_ready"].done() and not job.done()
+        finally:
+            if not previous.done():
+                previous.set_result(None)
+            indexer.set_result(None)
         state = job.result(3)
+    assert source is state.prepared_sparse_sources[0]
     worker.record_state(adapter, state, plan["request"])
     assert state.has_cache() and state.shared_request_active
     assert all(
         layer.memory_objs == () for layer in state.prepared_sparse_sources[0].layers
     )
     worker.release_sources(state, adapter.lmcache_engine)
+
+
+def test_failed_host_source_preparation_retires_the_imported_leases(definitions):
+    adapter, plan, _, _ = setup(definitions)
+    worker.submit_prepare(adapter, plan)
+
+    def invalid_descriptor(source):
+        assert plan["latent_shared_ready"].done() and source.owner_lease.is_valid()
+        raise ValueError("invalid host descriptor")
+
+    adapter.prepare_sparse_host_source = invalid_descriptor
+    with pytest.raises(ValueError, match="invalid host descriptor"):
+        worker.run_cold(adapter, plan, None, complete())
+    assert adapter.lmcache_engine.compact_source_importer.sources_drained()
 
 
 def test_dcp_workers_restore_owned_rows_from_the_same_prepared_prefix(definitions):

@@ -135,6 +135,32 @@ def test_source_publication_waits_for_matching_group_frontiers(
             )
 
 
+@pytest.mark.parametrize("resident,used_ring", [(0, False), (511, True), (0, True)])
+def test_source_refresh_prepares_replacements_for_active_ring_sources(
+    resident: int, used_ring: bool
+) -> None:
+    publisher = SourcePublisher(2)
+    prepared = []
+    publisher.prepare_sparse_host_source = prepared.append
+    caches = {group: make_source_cache(511, 2) for group in (0, 1)}
+    state = SimpleNamespace(
+        cache_kwargs=lambda group, two_groups: caches[group],
+        dense_prefix_resident_tokens=resident,
+        prepared_sparse_sources={},
+    )
+    publisher.refresh_sources(state, 511)
+    previous = state.prepared_sparse_sources[0]
+    assert prepared == []
+    if used_ring:
+        object.__setattr__(previous, "host_dma_descriptors", {})
+    publisher.refresh_sources(state, 511)
+    if resident or not used_ring:
+        assert prepared == []
+    else:
+        assert len(prepared) == 1 and prepared[0] is state.prepared_sparse_sources[0]
+        assert prepared[0] is not previous
+
+
 @pytest.mark.parametrize("malformed", ["overlap", "pointer-count"])
 def test_source_publication_keeps_strict_validation(malformed: str) -> None:
     publisher = SourcePublisher(1)

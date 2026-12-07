@@ -449,7 +449,11 @@ def test_compact_and_live_workers_publish_their_owned_snapshot(
         token_mask=torch.ones(length, dtype=torch.bool),
         latent_kvcaches=[], latent_shared_ready=Future(),
     )
-    state = NS(prepared_sparse_sources={}, has_cache=lambda: True)
+    state = NS(
+        prepared_sparse_sources={},
+        dense_prefix_resident_tokens=0,
+        has_cache=lambda: True,
+    )
     calls = []
 
     def retrieve(
@@ -473,6 +477,7 @@ def test_compact_and_live_workers_publish_their_owned_snapshot(
         _num_layers_for_group=lambda group: 2,
         _sparse_retrieve_kwargs=lambda *a, **kw: ({}, None, None),
         _refresh_prepared_sparse_sources=seal,
+        prepare_sparse_host_source=lambda source: calls.append(source),
         _record_dsa_cold_dense_load_readiness=lambda *a, **kw: calls.append("fence"),
         _worker_retrieve_state={},
         _record_shared_worker_retrieve_state=lambda *a, **kw: calls.append("adopt"),
@@ -497,7 +502,12 @@ def test_compact_and_live_workers_publish_their_owned_snapshot(
     assert result.metadata_token_ids is plan["tokens"]
     history[0] = -1
     assert result.metadata_token_ids[0] == 0
-    assert calls == ([] if live else ["retrieve"]) + ["fence", "adopt", "publish"]
+    assert calls == ([] if live else ["retrieve"]) + [
+        result.prepared_sparse_sources[0],
+        "fence",
+        "adopt",
+        "publish",
+    ]
 
 
 @pytest.mark.parametrize("snapshot_length", [0, 3, 5])

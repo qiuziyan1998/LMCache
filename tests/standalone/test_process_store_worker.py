@@ -442,10 +442,17 @@ def test_paired_growth_reprepares_exact_partial_successor_with_actual_cpu_proof(
     )
     worker.native_source_lifetime = NativeSourceLifetime(lambda: None, pytest.fail)
     worker._ordered_checkpoint_agreement = lambda *args: args[-1]
-    states, completed = {}, []
+    states, completed, warmed = {}, [], []
+
+    def prepare_host(source):
+        assert source.owner_lease.is_valid()
+        object.__setattr__(source, "host_dma_descriptors", {"test": True})
+        warmed.append(source)
+
     adapter = NS(
         lmcache_engine=worker,
         _worker_retrieve_state=states,
+        prepare_sparse_host_source=prepare_host,
         _is_decode_window_save_request=lambda request: True,
         _decode_window_save_is_next_expected=lambda request: True,
         _num_layers_for_group=runtime.num_layers_for_group,
@@ -467,6 +474,8 @@ def test_paired_growth_reprepares_exact_partial_successor_with_actual_cpu_proof(
         decode_window_end=5,
     )
     for end, start in ((5, 0), (9, 4)):
+        # The save-only successor inherits ring usage from its previous source.
+        request.is_sparse_decode = start == 0
         request.token_ids = list(range(end))
         request.decode_window_start, request.decode_window_end = start, end
         mask = torch.ones(end, dtype=torch.bool)
@@ -497,6 +506,8 @@ def test_paired_growth_reprepares_exact_partial_successor_with_actual_cpu_proof(
             if op.method == "prepare_store"
         ]
         state = states["request"]
+        assert len(warmed) == (1 if start == 0 else 2)
+        assert warmed[-1] is state.prepared_sparse_sources[0]
         assert state.token_count == end and state.indexer_npu_resident
         assert state.prepared_sparse_sources[0].total_tokens == end
         assert state.process_source_plan["ends"][-1] == end

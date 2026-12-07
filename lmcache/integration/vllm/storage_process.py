@@ -796,10 +796,18 @@ def run_cold(
             raise RuntimeError("CPU source import failed on another TP rank")
         plan["storage_sources"] = sources
         plan["latent_shared_ready"].set_result(None)
-        if getattr(request.load_spec, "dsa_cold_resident_load", False):
+        resident = getattr(request.load_spec, "dsa_cold_resident_load", False)
+        if resident:
             load_prepared_dense_source(adapter, sources[0], plan, 0)
             state.dense_prefix_resident_tokens = plan["token_count"]
         mark("resident_load_ms", "indexer_wait")
+        prepare_host = getattr(adapter, "prepare_sparse_host_source", None)
+        if not resident and prepare_host is not None:
+            # Group 1 is already free to load on its own stream. Prepare this
+            # generation's host addresses on the cold worker before joining it.
+            phase = "host_source_prepare"
+            prepare_host(sources[0])
+            mark("host_source_prepare_ms", "indexer_wait")
         indexer.result()
         mark("indexer_remaining_wait_ms", "state_publication")
         state.indexer_npu_resident = True
@@ -1181,6 +1189,14 @@ def promote_store(adapter: Any, request: Any, result: Any) -> None:
         )
         state.prepared_sparse_sources = sources
         state.location, state.metadata_warm = "LocalCPU", True
+        prepare_host = getattr(adapter, "prepare_sparse_host_source", None)
+        # A decode-window save can replace a ring source without itself
+        # carrying sparse-load metadata. Warm its successor as well.
+        if prepare_host is not None and (
+            request.is_sparse_decode
+            or (source is not None and source.host_dma_descriptors is not None)
+        ):
+            prepare_host(sources[0])
         state.token_count = reply.source_end
         state.metadata_token_ids = request.token_ids[: reply.source_end]
         state.process_load_generation = generation

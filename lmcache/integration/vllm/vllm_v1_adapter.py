@@ -2,7 +2,7 @@
 # Standard
 from functools import cached_property
 from collections import deque
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
@@ -2336,6 +2336,7 @@ class WarmSparseGraphStep:
 
 class LMCacheConnectorV1Impl:
     supports_preemption_checkpoint = False
+    prepare_sparse_host_source: Callable[[PreparedSparseSource], None] | None = None
     _defer_prepared_sparse_setup = False
     _supports_selected_group0_omit_skip = True
     _layerwise_prefill_p_node = False
@@ -7043,6 +7044,15 @@ class LMCacheConnectorV1Impl:
             )
             if source is not None:
                 prepared[kv_group] = source
+        prepare_host = getattr(self, "prepare_sparse_host_source", None)
+        if (
+            prepare_host is not None
+            and 0 in prepared
+            and not state.dense_prefix_resident_tokens
+        ):
+            previous = state.prepared_sparse_sources.get(0)
+            if previous is not None and previous.host_dma_descriptors is not None:
+                prepare_host(prepared[0])
         state.prepared_sparse_sources = prepared
 
     def _prepared_sparse_source(
@@ -8300,6 +8310,9 @@ class LMCacheConnectorV1Impl:
             source = state.prepared_sparse_sources.get(0)
             if source is None:
                 raise RuntimeError("Cold compact latent source was not sealed")
+            prepare_host = getattr(self, "prepare_sparse_host_source", None)
+            if prepare_host is not None and not state.dense_prefix_resident_tokens:
+                prepare_host(source)
             if live_state is None and source.graph_owners is not None:
                 # Both loading branches have finished modifying this private
                 # state. Readiness is still enforced by the coordinator.
