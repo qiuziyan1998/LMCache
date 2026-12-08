@@ -116,7 +116,7 @@ class CPUCacheRuntime(CPUCacheOperations):
             session for session in sessions if session.startswith("worker-")
         )
         self._registrations: dict[str, dict[str, Any]] = {}
-        self._layout_received: set[str] = set()
+        self._layout_cpu_shared: dict[str, bool] = {}
         self._layout_starting = False
         self._serving_ready = False
         self._registration_error: str | None = None
@@ -220,7 +220,11 @@ class CPUCacheRuntime(CPUCacheOperations):
         return self.registration_status()
 
     def bind_layout(
-        self, layout: LayoutSpec, session: str | None = None
+        self,
+        layout: LayoutSpec,
+        session: str | None = None,
+        *,
+        mla_cache_cpu_source_tp_shared: bool = False,
     ) -> dict[str, Any]:
         """Finalize registered metadata using the existing native session."""
         layout.validate()
@@ -235,8 +239,6 @@ class CPUCacheRuntime(CPUCacheOperations):
                 if self.layout != layout:
                     self._registration_error = "Worker source layouts disagree"
                     raise ValueError("CPU layout cannot change during a service epoch")
-                if session is not None:
-                    self._layout_received.add(session)
                 apply = False
             else:
                 apply = True
@@ -244,15 +246,24 @@ class CPUCacheRuntime(CPUCacheOperations):
             self._apply_layout(layout)
         with self._lock:
             if session is not None:
-                self._layout_received.add(session)
+                prior = self._layout_cpu_shared.setdefault(
+                    session, mla_cache_cpu_source_tp_shared
+                )
+                if prior != mla_cache_cpu_source_tp_shared:
+                    self._registration_error = "Worker CPU source sharing changed"
+                    raise ValueError(self._registration_error)
             start = (
                 session is not None
-                and self._workers <= self._layout_received
+                and self._registration_error is None
+                and self._workers <= self._layout_cpu_shared.keys()
                 and self._workers <= self._registrations.keys()
                 and not self._layout_starting
                 and not self._serving_ready
             )
             if start:
+                self.metadata.mla_cache_cpu_source_tp_shared = all(
+                    self._layout_cpu_shared.values()
+                )
                 self._layout_starting = True
         if start:
             try:
@@ -918,6 +929,9 @@ class CPUCacheRuntime(CPUCacheOperations):
             return self.bind_layout(
                 msgspec.convert(payload["layout"], type=LayoutSpec),
                 identity.client_session,
+                mla_cache_cpu_source_tp_shared=(
+                    payload.get("mla_cache_cpu_source_tp_shared") is True
+                ),
             )
         if request.method == "lookup":
             return self.lookup(payload, identity)

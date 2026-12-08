@@ -96,8 +96,12 @@ def imported(importer, reply):
     )
 
 
-def test_local_cpu_only_worker_binds_layout_without_remote_reader(monkeypatch):
+@pytest.mark.parametrize("cpu_shared", [None, False, True])
+def test_local_cpu_only_worker_binds_layout_without_remote_reader(
+    monkeypatch, cpu_shared
+):
     from lmcache.v1.rpc import storage_layout
+    from lmcache.v1.rpc.storage_bootstrap import WorkerStorageBootstrap
 
     importer, _, _ = fixture()
     bound = []
@@ -105,7 +109,8 @@ def test_local_cpu_only_worker_binds_layout_without_remote_reader(monkeypatch):
         descriptor={},
         reader=None,
         mapping=SimpleNamespace(passive_allocator=lambda: "mapped-allocator"),
-        bind_layout=bound.append,
+        session="worker-0",
+        timeout_s=1,
         device_base=4096,
         client=SimpleNamespace(),
         drain_guards=[],
@@ -127,6 +132,16 @@ def test_local_cpu_only_worker_binds_layout_without_remote_reader(monkeypatch):
 
     actual_engine = Engine()
     actual_engine.__dict__.update(engine.__dict__)
+    if cpu_shared is not None:
+        actual_engine.metadata.mla_cache_cpu_source_tp_shared = cpu_shared
+
+    def control(method, payload, *_):
+        if method == "bind_layout":
+            bound.append(payload)
+        return {"layout_status": "READY"}
+
+    context.call = control
+    context.bind_layout = WorkerStorageBootstrap.bind_layout.__get__(context)
     monkeypatch.setattr(
         storage_layout, "freeze_storage_layout", lambda *a, **k: importer.layout
     )
@@ -134,7 +149,9 @@ def test_local_cpu_only_worker_binds_layout_without_remote_reader(monkeypatch):
         torch, "npu", SimpleNamespace(Event=lambda: None), raising=False
     )
     initialize_worker_storage(actual_engine)
-    assert bound == [importer.layout]
+    assert len(bound) == 1
+    assert bound[0]["mla_cache_cpu_source_tp_shared"] is (cpu_shared is True)
+    assert msgspec.convert(bound[0]["layout"], type=LayoutSpec) == importer.layout
     assert actual_engine.shared_cpu_cache_passive_allocator == "mapped-allocator"
     assert len(context.drain_guards) == 2
 

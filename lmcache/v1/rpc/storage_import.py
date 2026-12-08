@@ -44,7 +44,12 @@ def initialize_worker_storage(engine: Any) -> None:
     )
     if context.reader is not None:
         context.reader.bind_layout(engine.metadata)
-    context.bind_layout(layout)
+    context.bind_layout(
+        layout,
+        mla_cache_cpu_source_tp_shared=getattr(
+            engine.metadata, "mla_cache_cpu_source_tp_shared", False
+        ),
+    )
     engine.storage_layout = layout
     engine.shared_cpu_cache_mapping = context.mapping
     engine.shared_cpu_cache_passive_allocator = context.mapping.passive_allocator()

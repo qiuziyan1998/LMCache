@@ -149,7 +149,9 @@ class WorkerStorageBootstrap:
         ).result(timeout=self.timeout_s if timeout_s is None else timeout_s)
         return result.value if result.value is not None else {"status": result.status}
 
-    def bind_layout(self, layout: Any) -> Any:
+    def bind_layout(
+        self, layout: Any, *, mla_cache_cpu_source_tp_shared: bool = False
+    ) -> Any:
         """Bind immutable layout without registering native resources again."""
         import msgspec
 
@@ -158,6 +160,7 @@ class WorkerStorageBootstrap:
             {
                 "session": self.session,
                 "layout": msgspec.to_builtins(layout, builtin_types=(bytes,)),
+                "mla_cache_cpu_source_tp_shared": mla_cache_cpu_source_tp_shared,
             },
         )
         deadline = time.monotonic() + self.timeout_s

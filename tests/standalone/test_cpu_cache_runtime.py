@@ -108,7 +108,7 @@ def setup():
         )
         return runtime.handle(request), request
 
-    def bootstrap():
+    def bootstrap(cpu_shared=()):
         for rank in range(2):
             session = f"worker-{rank}"
             result, _ = work(
@@ -131,14 +131,10 @@ def setup():
             assert result.status == "COMPLETED"
         for rank in range(2):
             session = f"worker-{rank}"
-            result, _ = work(
-                session,
-                "bind_layout",
-                {
-                    "session": session,
-                    "layout": msgspec.to_builtins(owner.layout),
-                },
-            )
+            payload = {"session": session, "layout": msgspec.to_builtins(owner.layout)}
+            if rank < len(cpu_shared):
+                payload["mla_cache_cpu_source_tp_shared"] = cpu_shared[rank]
+            result, _ = work(session, "bind_layout", payload)
             assert result.status == "COMPLETED"
         assert result.value["status"] == "READY"
 
@@ -209,6 +205,30 @@ def test_all_worker_registration_and_layout_are_required(setup):
     bootstrap()
     result, _ = lookup(work)
     assert result.status == "COMPLETED" and result.value.matched_tokens == 5
+
+
+@pytest.mark.parametrize(
+    "claims,expected",
+    [
+        ((), False),
+        ((True,), False),
+        ((False, True), False),
+        ((True, "true"), False),
+        ((True, True), True),
+    ],
+)
+def test_cpu_source_sharing_requires_every_registered_worker(setup, claims, expected):
+    owner, runtime, _, bootstrap, _ = setup
+    at_startup = []
+    runtime.on_layout_bound = lambda: at_startup.append(
+        runtime.metadata.mla_cache_cpu_source_tp_shared
+    )
+    bootstrap(claims)
+    assert at_startup == [expected]
+    if expected:
+        with pytest.raises(ValueError, match="CPU source sharing changed"):
+            runtime.bind_layout(owner.layout, "worker-0")
+        assert runtime.registration_status()["layout_status"] == "FAILED"
 
 
 def test_layout_cannot_advertise_before_the_workers_native_registration(setup):
