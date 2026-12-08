@@ -117,6 +117,7 @@ class CPUCacheRuntime(CPUCacheOperations):
         )
         self._registrations: dict[str, dict[str, Any]] = {}
         self._layout_cpu_shared: dict[str, bool] = {}
+        self._registration_closed = False
         self._layout_starting = False
         self._serving_ready = False
         self._registration_error: str | None = None
@@ -177,14 +178,16 @@ class CPUCacheRuntime(CPUCacheOperations):
             error = (
                 "Worker registration does not cover the shared slab and native reader"
             )
-        if error is None and rank == 0 and self.native_io is not None:
-            try:
-                self.native_io.bind(
-                    resource.get("native_transport", {}), self.shared_cpu_cache_name
-                )
-            except (ValueError, TypeError) as exc:
-                error = str(exc)
         with self._lock:
+            if self._registration_closed:
+                raise StorageFailedSafe("Worker registration closed for this epoch")
+            if error is None and rank == 0 and self.native_io is not None:
+                try:
+                    self.native_io.bind(
+                        resource.get("native_transport", {}), self.shared_cpu_cache_name
+                    )
+                except (ValueError, TypeError) as exc:
+                    error = str(exc)
             if error:
                 self._registration_error = f"{session}: {error}"
             elif (
@@ -203,6 +206,7 @@ class CPUCacheRuntime(CPUCacheOperations):
                 return {
                     "status": "FAILED",
                     "layout_status": "FAILED",
+                    "registered": tuple(sorted(self._registrations)),
                     "error": self._registration_error,
                 }
             return {
@@ -216,7 +220,11 @@ class CPUCacheRuntime(CPUCacheOperations):
     def unregister_participant(self, session: str) -> dict[str, Any]:
         """Record shutdown without treating process loss as a DMA completion proof."""
         with self._lock:
-            self._registrations.pop(session, None)
+            if self._registrations.pop(session, None) is not None:
+                self._registration_closed = True
+                self._layout_cpu_shared.pop(session, None)
+                if not self._serving_ready:
+                    self._registration_error = "Worker left during layout startup"
         return self.registration_status()
 
     def bind_layout(
@@ -239,12 +247,8 @@ class CPUCacheRuntime(CPUCacheOperations):
                 if self.layout != layout:
                     self._registration_error = "Worker source layouts disagree"
                     raise ValueError("CPU layout cannot change during a service epoch")
-                apply = False
             else:
-                apply = True
-        if apply:
-            self._apply_layout(layout)
-        with self._lock:
+                self._apply_layout(layout)
             if session is not None:
                 prior = self._layout_cpu_shared.setdefault(
                     session, mla_cache_cpu_source_tp_shared
@@ -273,6 +277,8 @@ class CPUCacheRuntime(CPUCacheOperations):
                     self._registration_error = "CPU layout-bound initialization failed"
                 raise
             with self._lock:
+                if self._registration_error:
+                    raise StorageFailedSafe(self._registration_error)
                 self._serving_ready = True
         return {
             "layout_digest": layout.digest,

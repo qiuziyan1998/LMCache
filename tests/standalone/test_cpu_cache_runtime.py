@@ -108,7 +108,7 @@ def setup():
         )
         return runtime.handle(request), request
 
-    def bootstrap(cpu_shared=()):
+    def bootstrap(cpu_shared=(), *, after_first_bind=None):
         for rank in range(2):
             session = f"worker-{rank}"
             result, _ = work(
@@ -136,7 +136,9 @@ def setup():
                 payload["mla_cache_cpu_source_tp_shared"] = cpu_shared[rank]
             result, _ = work(session, "bind_layout", payload)
             assert result.status == "COMPLETED"
-        assert result.value["status"] == "READY"
+            if rank == 0 and after_first_bind is not None:
+                after_first_bind()
+        assert result.value["status"] == ("WAITING" if after_first_bind else "READY")
 
     def populate():
         pages = []
@@ -229,6 +231,34 @@ def test_cpu_source_sharing_requires_every_registered_worker(setup, claims, expe
         with pytest.raises(ValueError, match="CPU source sharing changed"):
             runtime.bind_layout(owner.layout, "worker-0")
         assert runtime.registration_status()["layout_status"] == "FAILED"
+
+
+@pytest.mark.parametrize("during_startup", [True, False])
+def test_unregistered_worker_cannot_reuse_layout_in_same_epoch(setup, during_startup):
+    from lmcache.v1.cpu_cache import StorageFailedSafe
+
+    owner, runtime, work, bootstrap, _ = setup
+    bind = runtime.bind_layout
+
+    def retire_first_worker():
+        registration = dict(runtime._registrations["worker-0"])
+        registration["resource"] = dict(registration["resource"], pid=1000)
+        work("worker-0", "unregister_participant", {"session": "worker-0"})
+        result, _ = work("worker-0", "register_participant", registration)
+        assert result.status == "FAILED_SAFE"
+        assert "worker-0" not in runtime.registration_status()["registered"]
+        assert "worker-0" not in runtime._layout_cpu_shared
+        with pytest.raises(StorageFailedSafe):
+            bind(owner.layout, "worker-0", mla_cache_cpu_source_tp_shared=True)
+
+    if during_startup:
+        runtime.on_layout_bound = lambda: pytest.fail("published during teardown")
+        bootstrap((True, True), after_first_bind=retire_first_worker)
+        assert runtime.registration_status()["layout_status"] == "FAILED"
+        assert not runtime._serving_ready
+    else:
+        bootstrap((True, True))
+        retire_first_worker()
 
 
 def test_layout_cannot_advertise_before_the_workers_native_registration(setup):
