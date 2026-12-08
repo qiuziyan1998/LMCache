@@ -4,6 +4,8 @@
 # Standard
 from concurrent.futures import Future, TimeoutError
 from dataclasses import replace
+from itertools import islice
+from operator import eq
 from typing import Any, Generator
 import time
 
@@ -937,6 +939,85 @@ def run_cold(
                 else 0.0,
                 **phases,
             )
+
+
+def _same_token_prefix(left: list[int], right: list[int], end: int) -> bool:
+    """Compare accepted history without allocating two context-sized slices."""
+    return min(len(left), len(right)) >= end and all(islice(map(eq, left, right), end))
+
+
+def validate_covering_sparse_prefix(
+    engine: Any, state: Any, request: Any, required: int, *, finalizing: bool = False
+) -> None:
+    """Check a ticketless decode against a longer, already published process source.
+
+    ``required`` is the scheduler's logical prefix, not the physical packet
+    length. A full row proves its accepted token history. Raise RuntimeError
+    rather than reacquiring a source without a lookup ticket.
+    """
+    proof = vars(request).pop("_covering_prefix_proof", None) if finalizing else None
+    spec = request.load_spec
+    source = state.prepared_sparse_sources.get(0)
+    epoch = getattr(request, "dcp_allocation_epoch", 0)
+    indexer_ready = (
+        getattr(state, "dcp_indexer_ready_epoch", 0) == epoch
+        if epoch
+        else state.indexer_npu_resident
+    )
+    if (
+        not request.is_sparse_decode
+        or request.resumed_from_preemption
+        or spec is None
+        or not spec.can_load
+        or getattr(spec, "dsa_full_resident", False)
+        or request.sparse_warm_ref
+        or spec.cpu_source_ticket is not None
+        or getattr(spec, "dsa_cold_compact_resume", False)
+        or getattr(spec, "process_ordinary_resume", False)
+        or required != spec.lmcache_cached_tokens
+        or not 0 < required < state.token_count
+        or not 0 <= (spec.dsa_remap_frontier or 0) <= required
+        or state.req_id != request.req_id
+        or not state.shared_request_active
+        or state.shared_latent_status != "present"
+        or state.shared_index_status != "present"
+        or state.shared_generation != engine.shared_cpu_cache_generation
+        or state.pointer_cache_generation != state.shared_generation
+        or not indexer_ready
+        or state.indexer_npu_materialization_pending
+        or source is None
+        or source.total_tokens != state.token_count
+        or not engine.compact_source_importer.is_certified_source(
+            source, request.req_id, getattr(state, "process_load_generation", -1)
+        )
+    ):
+        raise RuntimeError(
+            f"Process sparse prefix lacks a covering live source: {request.req_id}"
+        )
+    history = state.metadata_token_ids
+    tokens = request.token_ids
+    # Worker-owned metadata is immutable for this step. Only reuse its content
+    # comparison; lease, indexer epoch and generation are checked on every call.
+    if (
+        proof is not None
+        and proof[0] is source.binding_token
+        and proof[1] == required
+        and proof[2] is history
+        and proof[3] is tokens
+        and len(history) == state.token_count
+        and len(tokens) >= required
+    ):
+        return
+    if len(history) != state.token_count or not _same_token_prefix(
+        history, tokens, required
+    ):
+        raise RuntimeError(
+            f"Process sparse prefix does not match request history: {request.req_id}"
+        )
+    if not finalizing:
+        request._covering_prefix_proof = (
+            source.binding_token, required, history, tokens,
+        )
 
 
 def record_state(adapter: Any, state: Any, request: Any) -> None:

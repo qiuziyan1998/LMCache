@@ -65,6 +65,8 @@ def adapter_class(monkeypatch: pytest.MonkeyPatch) -> type:
         serving_perf_enabled=lambda: False,
         _lmcache_nvtx_annotate=lambda fn: fn,
         Mapping=Mapping,
+        INDEXER_RETRIEVE_FULL="full", INDEXER_RETRIEVE_RESIDENT_SKIP="resident_skip",
+        INDEXER_RETRIEVE_METADATA_ONLY="metadata_only",
     )
     source_class(
         BASE,
@@ -85,6 +87,15 @@ def adapter_class(monkeypatch: pytest.MonkeyPatch) -> type:
             "_consume_completed_layerwise_store",
             "_promote_layerwise_store_result",
             "_prepared_sparse_source",
+            "_start_load_kv",
+            "_load_tokens_for_retrieve",
+            "_load_token_mask_for_retrieve",
+            "_full_hit_recalc_last_token",
+            "_consume_dsa_cold_dense_load_readiness",
+            "_sparse_retrieve_kwargs",
+            "_shared_sparse_decode_indexer_retrieve_mode",
+            "_prepared_sparse_sources_current",
+            "_finalize_worker_retrieve_state_from_metadata",
             "_layerwise_save_storer_key",
             "_layerwise_save_range",
             "_is_dsa_two_groups",
@@ -207,6 +218,7 @@ def test_receiver_direct_option_keeps_local_prefill_source(
     setup: Any,
     adapter_class: type,
     tail: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _, worker, runtime, _ = engine(setup)
     worker.config.pd_role = "receiver"
@@ -337,6 +349,70 @@ def test_receiver_direct_option_keeps_local_prefill_source(
             if op.method == "commit_write"
         ]
     ) == 2 * len(ends)
+    # First full sparse row after the resident threshold, including a nonowner.
+    req.sparse_warm_ref = req.resumed_from_preemption = False
+    req.dcp_indexer_owner, req.dcp_allocation_epoch = 0, 7
+    req.load_spec = NS(
+        can_load=True,
+        vllm_cached_tokens=0,
+        lmcache_cached_tokens=5,
+        cpu_source_ticket=None,
+        dsa_remap_frontier=0,
+    )
+    req.token_ids = list(range(5))
+    req.retrieve_token_count = lambda: len(req.token_ids)
+    req.decode_ret_mask = req.decode_token_mask = None
+    req.shared_index_skipped = False
+    state.indexer_npu_resident, state.dcp_indexer_ready_epoch = not tail, 7
+    for name in (
+        "_layerwise_requests",
+        "layerwise_retrievers",
+        "_layerwise_sparse_req_ids",
+        "_layerwise_retriever_is_sparse",
+        "_layerwise_sparse_shared_ordered",
+    ):
+        setattr(obj, name, [])
+    obj._prune_worker_retrieve_state = lambda *args: None
+    obj._drain_layerwise_retrievers = lambda: None
+    obj._is_deferred_layerwise_prefill_load_step = lambda _: False
+    obj._prepare_p_node_layerwise_save_storers = lambda _: None
+    obj._stats_monitor = Mock()
+    obj.enable_blending = obj._defer_prepared_sparse_setup = False
+    checked = Mock(wraps=bridge._same_token_prefix)
+    monkeypatch.setattr(bridge, "_same_token_prefix", checked)
+    state.dense_load_readiness, state.dense_load_readiness_consumed = object(), False
+    wait = worker.gpu_connector.consume_dense_load_readiness = Mock()
+
+    def consume(tokens, mask, **kwargs):
+        wait.assert_called_once_with(state.dense_load_readiness)
+        assert kwargs["prepared_sparse_source"] is source
+        assert kwargs["lmcache_cached_tokens"] == len(tokens) == 5
+        yield
+
+    worker.retrieve_layer_head_token_wise = consume
+    ctx = NS(attn_metadata={})
+    req.token_ids[0] = -1
+    with pytest.raises(RuntimeError, match="request history"):
+        obj._start_load_kv(ctx)
+    req.token_ids[0] = 0
+    checked.reset_mock()
+    obj._start_load_kv(ctx)
+    obj._finalize_worker_retrieve_state_from_metadata(NS(requests=[req]))
+    checked.assert_called_once()
+    assert "_covering_prefix_proof" not in vars(req)
+    bridge.validate_covering_sparse_prefix(worker, state, req, 5)
+    state.dcp_indexer_ready_epoch -= 1
+    with pytest.raises(RuntimeError, match="covering live source"):
+        obj._finalize_worker_retrieve_state_from_metadata(NS(requests=[req]))
+    state.dcp_indexer_ready_epoch += 1
+    assert "_covering_prefix_proof" not in vars(req)
+    # A changed history must be compared again even with the original lease.
+    bridge.validate_covering_sparse_prefix(worker, state, req, 5)
+    req.token_ids = [-1, *req.token_ids[1:]]
+    with pytest.raises(RuntimeError, match="request history"):
+        obj._finalize_worker_retrieve_state_from_metadata(NS(requests=[req]))
+    assert state.token_count == source.total_tokens == end
+    assert len(worker.storage_process.client.operations) == operations
     bridge.release_sources(state, worker)
     assert worker.compact_source_importer.sources_drained()
 

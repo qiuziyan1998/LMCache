@@ -6890,6 +6890,19 @@ class LMCacheConnectorV1Impl:
                 # Do not shrink state while consuming an async reference that
                 # predates a worker-side decode-save promotion.
                 token_count = max(token_count, int(state.token_count))
+            elif (
+                state.token_count > token_count
+                and getattr(self.lmcache_engine, "storage_process", None) is not None
+                and request.load_spec.cpu_source_ticket is None
+            ):
+                from lmcache.integration.vllm.storage_process import (
+                    validate_covering_sparse_prefix,
+                )
+
+                validate_covering_sparse_prefix(
+                    self.lmcache_engine, state, request, token_count, finalizing=True
+                )
+                token_count = state.token_count
             if self._prepared_sparse_sources_current(
                 state,
                 request,
@@ -6948,6 +6961,7 @@ class LMCacheConnectorV1Impl:
         shared_cpu_preflight_state: Optional[dict[str, Any]],
         metadata_only: bool = False,
         registered_destination_layout: Any = None,
+        source_extent: Optional[int] = None,
     ) -> tuple[
         dict[str, Any],
         Optional[dict[str, Any]],
@@ -6964,7 +6978,7 @@ class LMCacheConnectorV1Impl:
             prepared_source = self._prepared_sparse_source(
                 retrieve_state,
                 kv_group,
-                prepared_token_count,
+                source_extent if source_extent is not None else prepared_token_count,
             )
         if request.sparse_warm_ref and prepared_source is None:
             raise RuntimeError(
@@ -8305,14 +8319,33 @@ class LMCacheConnectorV1Impl:
                 )
 
             process_storage = getattr(self.lmcache_engine, "storage_process", None)
+            source_extent = None
+            if (
+                process_storage is not None
+                and request.is_sparse_decode
+                and sparse_bound_state is None
+            ):
+                prior = self._worker_retrieve_state.get(request.req_id)
+                if (
+                    prior is not None
+                    and prior.token_count > token_count
+                    and request.load_spec.cpu_source_ticket is None
+                ):
+                    from lmcache.integration.vllm.storage_process import (
+                        validate_covering_sparse_prefix,
+                    )
+
+                    validate_covering_sparse_prefix(
+                        self.lmcache_engine, prior, request, token_count
+                    )
+                    self._consume_dsa_cold_dense_load_readiness(prior)
+                    sparse_bound_state = prior
+                    source_extent = prior.token_count
             if process_storage is not None and (
                 not request.is_sparse_decode
                 or (
-                    # A validated warm reference can use a longer prepared source.
                     sparse_bound_state is None
-                    and self._prepared_sparse_source(
-                        self._worker_retrieve_state.get(request.req_id), 0, token_count
-                    ) is None
+                    and self._prepared_sparse_source(prior, 0, token_count) is None
                 )
             ):
                 from lmcache.integration.vllm.storage_process import ordinary_layerwise_load
@@ -8360,36 +8393,16 @@ class LMCacheConnectorV1Impl:
                         vllm_cached_tokens=request.load_spec.vllm_cached_tokens,
                     )
                 elif request.is_sparse_decode:
-                    prior_retrieve_state = sparse_bound_state
-                    retrieve_state_invalidated = False
-                    if hasattr(self, "_worker_retrieve_state"):
-                        if prior_retrieve_state is None:
-                            prior_retrieve_state = self._worker_retrieve_state.get(
-                                request.req_id
-                            )
-                        if (
-                            prior_retrieve_state is not None
-                            and not request.sparse_warm_ref
+                    bound_state = sparse_bound_state
+                    if bound_state is None and hasattr(self, "_worker_retrieve_state"):
+                        prior = self._worker_retrieve_state.get(request.req_id)
+                        if prior is not None:
+                            self._trim_dense_prefix_seed_for_sparse(prior, token_count)
+                        if self._should_invalidate_worker_retrieve_state(
+                            request, token_count
                         ):
-                            self._trim_dense_prefix_seed_for_sparse(
-                                prior_retrieve_state,
-                                token_count,
-                            )
-                        retrieve_state_invalidated = (
-                            not request.sparse_warm_ref
-                            and self._should_invalidate_worker_retrieve_state(
-                                request, token_count
-                            )
-                        )
-                        if retrieve_state_invalidated:
                             self._drop_worker_retrieve_state(request.req_id)
-                        bound_state = (
-                            sparse_bound_state
-                            if sparse_bound_state is not None
-                            else self._worker_retrieve_state_for_request(request)
-                        )
-                    else:
-                        bound_state = None
+                        bound_state = self._worker_retrieve_state_for_request(request)
 
                     retrieve_state = bound_state
                     if retrieve_state is None:
@@ -8418,6 +8431,7 @@ class LMCacheConnectorV1Impl:
                         bound_state,
                         kvcaches=kvcaches,
                         token_count=token_count,
+                        source_extent=source_extent,
                         slot_mapping=slot_mapping,
                         sync=sync,
                         kv_group=0,
