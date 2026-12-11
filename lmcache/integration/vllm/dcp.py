@@ -43,7 +43,7 @@ class DcpWriteLayout:
     """Describe Group-0 addressing without changing canonical CPU page positions.
 
     ``live_origin`` is the number of physical block-table columns preceding
-    ordinary local positions (the compact scratch reservation), not tokens.
+    ordinary local positions, covering dynamic scratch and the fixed prompt region.
     Group 1 must continue to use its ordinary replicated mapping.
     """
 

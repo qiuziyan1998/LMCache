@@ -2405,6 +2405,7 @@ class LMCacheConnectorV1Impl:
         self._dsa_dcp_size = None
         self._dsa_dcp_live_origin = 0
         self._dsa_dcp_cold_geometry = None
+        self._local_resident_prefix_tokens = 0
         if runtime_group_layer_counts is not None:
             latent_spec = kv_cache_config.kv_cache_groups[0].kv_cache_spec
             indexer_spec = kv_cache_config.kv_cache_groups[1].kv_cache_spec
@@ -2423,7 +2424,10 @@ class LMCacheConnectorV1Impl:
                 ):
                     raise ValueError("Invalid decoder DCP cache geometry")
                 self._dsa_dcp_size = dcp_size
+            fixed_tokens = getattr(latent_spec, "dsa_compact_startup_resident_prompt_tokens", 0)
+            if dcp_size or fixed_tokens:
                 from vllm.v1.core.dsa_shared_pool import (
+                    dsa_dcp_reserved_blocks,
                     dsa_scratch_blocks_for_topk,
                     dsa_shared_block_layout,
                 )
@@ -2433,7 +2437,14 @@ class LMCacheConnectorV1Impl:
                     kv_cache_config.dsa_index_topk, latent_spec.block_size,
                     kv_cache_config.dsa_num_speculative_tokens + 1,
                 )
-                self._dsa_dcp_live_origin = cdiv(scratch, bundle) * bundle
+                scratch, fixed_prompt = dsa_dcp_reserved_blocks(
+                    scratch, latent_spec.block_size, dcp_size or 1, bundle, fixed_tokens,
+                )
+                if not dcp_size:
+                    # Local compact admission keeps this contiguous prefix in HBM.
+                    self._local_resident_prefix_tokens = (scratch + fixed_prompt) * latent_spec.block_size
+            if dcp_size:
+                self._dsa_dcp_live_origin = scratch + fixed_prompt
                 from lmcache.integration.vllm.dcp import DcpColdLoadGeometry
 
                 # Ring storage shifts the live table. Keep the dense cold-load cutoff.
@@ -12485,7 +12496,9 @@ class LMCacheConnectorV1Impl:
                 )
             )
             and (
-                1 < num_external_hit_tokens <= self._dsa_scratch_capacity
+                1 < num_external_hit_tokens <= max(
+                    self._dsa_scratch_capacity, getattr(self, "_local_resident_prefix_tokens", 0)
+                )
                 or (
                     getattr(self, "_dsa_dcp_cold_geometry", None) is not None
                     and self._dsa_dcp_cold_geometry.fits(

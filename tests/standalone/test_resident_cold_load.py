@@ -104,10 +104,11 @@ def test_dcp_resident_admission_bounds_growth_and_preserves_policy(
         assert request.kv_resume_checkpoint == (1, length, length - 1)
 
 
-@pytest.mark.parametrize("length", [2, 127, 128, 129, 280, 1025, 4095, 4096, 4097])
+@pytest.mark.parametrize("reserved,length", [(0, n) for n in (2, 127, 128, 129, 280, 1025, 4095, 4096, 4097)]
+                         + [(8192, 8192), (8192, 8193)])
 @pytest.mark.parametrize("role", [None, "sender", "receiver"])
 @pytest.mark.parametrize("capable", [False, True])
-def test_short_full_hit_uses_resident_cold_admission(length, role, capable):
+def test_short_full_hit_uses_resident_cold_admission(reserved, length, role, capable):
     request = NS(
         request_id="r",
         num_tokens=length,
@@ -124,6 +125,7 @@ def test_short_full_hit_uses_resident_cold_admission(length, role, capable):
         _lmcache_chunk_size=1024,
         _block_size=128,
         _dsa_scratch_capacity=4096,
+        _local_resident_prefix_tokens=reserved,
         _dsa_kv_policy_threshold=0,
         config=NS(
             pd_role=role, min_retrieve_tokens=0, dsa_group1_load_mode="p2p_preferred"
@@ -138,7 +140,7 @@ def test_short_full_hit_uses_resident_cold_admission(length, role, capable):
     )(adapter, request, 0)
     spec = adapter.load_specs["r"]
     assert matched == length - 1
-    resident = capable and role == "receiver" and length <= 4096
+    resident = capable and role == "receiver" and length <= max(reserved, 4096)
     assert getattr(spec, "dsa_cold_resident_load", False) == resident
     if resident:
         assert spec.dsa_cold_compact_load
