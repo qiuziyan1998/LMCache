@@ -6,6 +6,15 @@ from dataclasses import dataclass
 
 
 @dataclass(frozen=True, slots=True)
+class ResidentIndexerAddressing:
+    """Worker-local destination coordinates. Storage packets retain their wire layout."""
+
+    logical_blocks: int
+    # Layer -> key (and optional scale) -> child -> (base page, parent stride).
+    layers: tuple[tuple[tuple[tuple[int, int], ...], ...], ...]
+
+
+@dataclass(frozen=True, slots=True)
 class IndexerC8Layout:
     """A2/A3 INT8 keys with one FP16 scale per token (no numeric conversion)."""
 

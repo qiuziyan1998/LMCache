@@ -28,7 +28,7 @@ from lmcache.v1.cache_engine import LMCacheEngine, LMCacheEngineBuilder
 from lmcache.v1.config import LMCacheEngineConfig
 from lmcache.v1.control_group import LMCacheControlGroup
 from lmcache.v1.health_monitor.base import HealthMonitor
-from lmcache.v1.indexer_c8 import IndexerC8Layout
+from lmcache.v1.indexer_c8 import IndexerC8Layout, ResidentIndexerAddressing
 from lmcache.v1.internal_api_server.api_server import InternalAPIServer
 from lmcache.v1.lookup_client.abstract_client import LookupClientInterface
 from lmcache.v1.metadata import LMCacheMetadata
@@ -59,6 +59,7 @@ class VllmServiceFactory(BaseServiceFactory):
         indexer_c8_layout: Optional[IndexerC8Layout] = None,
         indexer_hbm_block_map: Optional[tuple[int, ...]] = None,
         dsa_dcp_size: Optional[int] = None,
+        resident_indexer_addressing: Optional[ResidentIndexerAddressing] = None,
     ) -> None:
         self.lmcache_config = lmcache_config
         self.vllm_config = vllm_config
@@ -67,6 +68,7 @@ class VllmServiceFactory(BaseServiceFactory):
         self.runtime_kv_group_layer_names = runtime_kv_group_layer_names
         self.indexer_c8_layout = indexer_c8_layout
         self.indexer_hbm_block_map = indexer_hbm_block_map
+        self.resident_indexer_addressing = resident_indexer_addressing
         self.dsa_dcp_size = dsa_dcp_size
         self.metadata: Optional[LMCacheMetadata] = None
         self.lmcache_engine: Optional[LMCacheEngine] = None
@@ -183,6 +185,7 @@ class VllmServiceFactory(BaseServiceFactory):
             runtime_kv_group_layer_names=self.runtime_kv_group_layer_names,
             indexer_c8_layout=self.indexer_c8_layout,
             indexer_hbm_block_map=self.indexer_hbm_block_map,
+            resident_indexer_addressing=self.resident_indexer_addressing,
             mla_cache_tp_replicated=local_mla and dcp_size == 1,
             mla_cache_cpu_source_tp_shared=(
                 local_mla

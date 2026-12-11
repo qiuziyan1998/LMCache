@@ -2406,6 +2406,7 @@ class LMCacheConnectorV1Impl:
         self._checkpoint_snapshots: list[tuple] = []
         self._checkpoint_cancels: list[tuple[str, int]] = []
 
+        resident = getattr(kv_cache_config, "dsa_resident_layout", None)
         indexer_c8_layout = None
         self._dsa_dcp_size = None
         self._dsa_dcp_live_origin = 0
@@ -2433,7 +2434,7 @@ class LMCacheConnectorV1Impl:
                     dsa_shared_block_layout,
                 )
 
-                bundle = dsa_shared_block_layout(latent_spec, indexer_spec).latent_blocks_per_bundle
+                bundle = (resident or dsa_shared_block_layout(latent_spec, indexer_spec)).latent_blocks_per_bundle
                 scratch = dsa_scratch_blocks_for_topk(
                     kv_cache_config.dsa_index_topk, latent_spec.block_size,
                     kv_cache_config.dsa_num_speculative_tokens + 1,
@@ -2461,6 +2462,19 @@ class LMCacheConnectorV1Impl:
                 )
                 indexer_c8_layout = IndexerC8Layout(indexer_spec.sparse_head_dim[-1], mask)
 
+        resident_addressing = None
+        if role == KVConnectorRole.WORKER and resident is not None:
+            from lmcache.v1.indexer_c8 import ResidentIndexerAddressing
+
+            indexer = resident.physical_planes[1]
+            resident_addressing = ResidentIndexerAddressing(
+                (resident.capacity_bundles + 1) * resident.indexer_blocks_per_bundle,
+                tuple(
+                    tuple(field.addresses for field in indexer[name])
+                    for name in kv_cache_config.kv_cache_groups[1].layer_names
+                ),
+            )
+
         indexer_hbm_block_map = None
         if role == KVConnectorRole.WORKER and getattr(
             kv_cache_config, "dsa_paired_bank_slots", 0
@@ -2478,6 +2492,7 @@ class LMCacheConnectorV1Impl:
             runtime_kv_group_layer_counts=runtime_group_layer_counts,
             indexer_c8_layout=indexer_c8_layout,
             indexer_hbm_block_map=indexer_hbm_block_map,
+            resident_indexer_addressing=resident_addressing,
             dsa_dcp_size=self._dsa_dcp_size,
             runtime_kv_group_layer_names=(
                 tuple(
@@ -3043,7 +3058,16 @@ class LMCacheConnectorV1Impl:
                 self.lmcache_engine.metadata.kv_layer_groups_manager
             )
             indexer_layout = self.lmcache_engine.metadata.indexer_c8_layout
-            if indexer_layout is not None and indexer_layout.mixed:
+            resident = getattr(
+                self.lmcache_engine.metadata, "resident_indexer_addressing", None
+            )
+            if resident is not None:
+                kv_layer_groups_manager.build_kv_layer_groups(
+                    self.kv_caches,
+                    indexer_c8_layout=indexer_layout,
+                    resident_logical_blocks=resident.logical_blocks,
+                )
+            elif indexer_layout is not None and indexer_layout.mixed:
                 kv_layer_groups_manager.build_kv_layer_groups(
                     self.kv_caches, indexer_c8_layout=indexer_layout
                 )

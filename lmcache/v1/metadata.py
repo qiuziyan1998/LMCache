@@ -8,7 +8,7 @@ import torch
 
 # First Party
 from lmcache.logging import init_logger
-from lmcache.v1.indexer_c8 import IndexerC8Layout
+from lmcache.v1.indexer_c8 import IndexerC8Layout, ResidentIndexerAddressing
 from lmcache.v1.kv_layer_groups import KVLayerGroupsManager
 
 logger = init_logger(__name__)
@@ -78,6 +78,7 @@ class LMCacheMetadata:
     mla_cache_tp_replicated: bool = False
     # The DCP receiver reads one global CPU source with rank-local HBM destinations.
     mla_cache_cpu_source_tp_shared: bool = False
+    resident_indexer_addressing: Optional[ResidentIndexerAddressing] = field(default=None, repr=False)
 
     def is_first_rank(self) -> bool:
         """Check if the current worker is the first rank"""

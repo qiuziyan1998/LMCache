@@ -205,6 +205,20 @@ def test_worker_hbm_permutation_does_not_change_persistent_identity(metadata):
         remote_fill_model_artifact_id="weights",
         remote_fill_cache_namespace="ns",
     )
+    from lmcache.v1.indexer_c8 import ResidentIndexerAddressing
+
+    resident = replace(
+        base,
+        resident_indexer_addressing=ResidentIndexerAddressing(
+            12,
+            (
+                (((0, 2), (1, 2)),),
+                (((0, 3), (1, 3)), ((0, 4), (2, 4))),
+                (((0, 2), (1, 2)),),
+            ),
+        ),
+    )
+    assert mooncake_payload_layout(cfg, base) == mooncake_payload_layout(cfg, resident)
     remapped = replace(base, indexer_hbm_block_map=tuple(range(36)))
     assert mooncake_payload_layout(cfg, base) == mooncake_payload_layout(cfg, remapped)
     assert base.get_shapes(7) == remapped.get_shapes(7)
