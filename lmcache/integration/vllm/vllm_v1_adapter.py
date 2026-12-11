@@ -2473,6 +2473,7 @@ class LMCacheConnectorV1Impl:
                     tuple(field.addresses for field in indexer[name])
                     for name in kv_cache_config.kv_cache_groups[1].layer_names
                 ),
+                getattr(resident, "indexer_lookup", None),
             )
 
         indexer_hbm_block_map = None

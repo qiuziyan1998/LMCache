@@ -2,7 +2,11 @@
 """The two-plane indexer packet stored as one atomic byte-valued cache object."""
 
 # Standard
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Optional
+
+if TYPE_CHECKING:
+    from vllm.v1.core.dsa_shared_pool import DSAResidentPageMap
 
 
 @dataclass(frozen=True, slots=True)
@@ -12,6 +16,7 @@ class ResidentIndexerAddressing:
     logical_blocks: int
     # Layer -> key (and optional scale) -> child -> (base page, parent stride).
     layers: tuple[tuple[tuple[tuple[int, int], ...], ...], ...]
+    lookup: Optional["DSAResidentPageMap"] = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
