@@ -734,11 +734,6 @@ class LoadSpec:
     # Staged SFA consumes resident vLLM KV; even a stale can_load must not
     # produce a sparse retrieve plan. Distinct from an in-flight resident restore.
     dsa_full_resident: bool = False
-    # Immutable original-prompt boundary for the optional resident KV tail.
-    dsa_preload_offset: Optional[int] = None
-    dsa_preload_base_block: int = 0
-    dsa_preload_world_size: int = 1
-    dsa_preload_shift: int = 0
 
 
 @dataclass
@@ -877,7 +872,6 @@ class RequestTracker:
     # that intentionally materialize only the indexer group. It is sticky
     # across rollback/preemption and monotonically increases for the request.
     dsa_nonresident_frontier: int = field(default=0, repr=False)
-    dsa_preload_offset: Optional[int] = field(default=None, repr=False)
     # Released frontier for the CURRENT vLLM block table. Preemption allocates
     # a fresh table, so this resets to zero while the sticky high-water mark
     # above remains available to recover sparse state from LMCache.
@@ -2675,13 +2669,9 @@ class LMCacheConnectorV1Impl:
             * dsa_topk
         )
         if dsa_topk and os.getenv("VLLM_ASCEND_SFA_PREFETCH_TYPE") == "3":
-            from vllm.v1.core.dsa_shared_pool import (
-                dsa_preload_config,
-                dsa_scratch_tokens,
-            )
+            from vllm.v1.core.dsa_shared_pool import dsa_scratch_tokens
 
             self._dsa_scratch_capacity = dsa_scratch_tokens(self._dsa_scratch_capacity)
-            self._dsa_preload = dsa_preload_config()
         # This threshold only selects the connector's KV loading/residency
         # policy. It does not select the attention kernel: SFA attention remains
         # sparse for both policies. 0 (default, unset or "0") disables the
@@ -7592,22 +7582,6 @@ class LMCacheConnectorV1Impl:
             "latent_shared_ready": Future(),
         }
         dcp_load = getattr(request, "dsa_dcp_load", None)
-        if getattr(request.load_spec, "dsa_preload_world_size", 1) > 1:
-            from vllm.distributed.parallel_state import get_dcp_group
-            group = get_dcp_group()
-            if group.world_size != request.load_spec.dsa_preload_world_size:
-                raise ValueError("Preload and worker DCP sizes differ")
-            plan["dsa_preload_rank"] = group.rank_in_group
-        if getattr(request.load_spec, "dsa_preload_offset", None) is not None:
-            spec = request.load_spec
-            span = self._block_size * spec.dsa_preload_world_size
-            count = (
-                cdiv(token_count + spec.dsa_preload_shift, span)
-                - (spec.dsa_preload_offset + spec.dsa_preload_shift) // span
-            )
-            indexer_block_ids.update(
-                range(spec.dsa_preload_base_block, spec.dsa_preload_base_block + count)
-            )
         if dcp_load is not None:
             # Resolve the rank from the same group that owns the worker KV.
             from vllm.distributed.parallel_state import get_dcp_group
@@ -7674,9 +7648,8 @@ class LMCacheConnectorV1Impl:
 
     def _try_prepare_dsa_live_split(self, request: ReqMeta) -> bool:
         """Reserve cold groups until live import succeeds or falls back."""
-        if (getattr(request.load_spec, "dsa_cold_resident_load", False)
-                or getattr(request.load_spec, "dsa_preload_offset", None) is not None):
-            return False  # This import path does not restore resident Group 0 rows.
+        if getattr(request.load_spec, "dsa_cold_resident_load", False):
+            return False  # Live compact sources do not restore resident Group 0.
         pending = getattr(self, "_dsa_live_split_pending", None)
         coordinator = getattr(self, "_cold_load_coordinator", None)
         futures = coordinator.futures if coordinator is not None else None
@@ -8366,12 +8339,6 @@ class LMCacheConnectorV1Impl:
             source = state.prepared_sparse_sources.get(0)
             if source is None:
                 raise RuntimeError("Cold compact latent source was not sealed")
-            if getattr(request.load_spec, "dsa_preload_offset", None) is not None:
-                from lmcache.integration.vllm.storage_process import (
-                    load_prepared_dense_source,
-                )
-
-                load_prepared_dense_source(self, source, plan, 0)
             prepare_host = getattr(self, "prepare_sparse_host_source", None)
             if prepare_host is not None and not state.dense_prefix_resident_tokens:
                 prepare_host(source)
@@ -12530,18 +12497,6 @@ class LMCacheConnectorV1Impl:
                 )
             )
         )
-        preload = getattr(self, "_dsa_preload", None)
-        preload_offset = None
-        if preload is not None:
-            request.dsa_preload_offset = None
-            output_limit = getattr(request, "max_tokens", None)
-            if (
-                full_request_hit and not resumed and num_computed_tokens == 0
-                and num_external_hit_tokens == request_prompt_tokens
-                and output_limit is not None and 0 < output_limit <= preload[1]
-            ):
-                preload_offset = max(0, request_prompt_tokens - preload[0])
-                resident_cold_load = False
         dsa_cold_compact_load = (
             self.supports_dsa_cold_compact_load()
             and num_computed_tokens == 0
@@ -12563,19 +12518,12 @@ class LMCacheConnectorV1Impl:
             )
             # Bounded D prefixes restore both groups into resident slots and
             # use a zero remap frontier. Other prefixes keep compact scratch.
-            and (
-                preload_offset is not None
-                or resident_cold_load
-                or compact_remap_frontier >= self._dsa_scratch_capacity
-            )
+            and (resident_cold_load or compact_remap_frontier >= self._dsa_scratch_capacity)
             # Preserve policy-controlled dense loading beyond the bounded
             # resident-prefix range; do not compact those requests implicitly.
-            and (
-                preload_offset is not None
-                or resident_cold_load
-                or num_external_hit_tokens
-                > getattr(self, "_dsa_kv_policy_threshold", 0)
-            )
+            and (resident_cold_load or num_external_hit_tokens > getattr(
+                self, "_dsa_kv_policy_threshold", 0
+            ))
         )
         if (
             query_scope == "preemption_checkpoint"
@@ -12664,14 +12612,9 @@ class LMCacheConnectorV1Impl:
         if dsa_cold_compact_load:
             self.load_specs[req_id].dsa_cold_compact_load = True
             self.load_specs[req_id].dsa_group1_direct_hbm = group1_direct_hbm
-            load_spec = self.load_specs[req_id]
-            if preload_offset is not None:
-                load_spec.dsa_preload_offset = preload_offset
-                request.dsa_preload_offset = preload_offset
-                load_spec.dsa_cold_resume_computed_end = compact_remap_frontier
             if resident_cold_load:
-                load_spec.dsa_cold_resident_load = True
-                load_spec.dsa_cold_resume_computed_end = compact_remap_frontier
+                self.load_specs[req_id].dsa_cold_resident_load = True
+                self.load_specs[req_id].dsa_cold_resume_computed_end = compact_remap_frontier
 
         if dsa_prefix_hit:
             remap_frontier = (
@@ -12707,10 +12650,7 @@ class LMCacheConnectorV1Impl:
         ordinary = getattr(load_spec, "process_ordinary_load", False)
         resident = getattr(load_spec, "dsa_cold_resident_load", False)
         dcp_size = getattr(self, "_dsa_dcp_size", None)
-        on_device_offset = getattr(load_spec, "dsa_preload_offset", None)
-        if (ordinary or dcp_size or on_device_offset is not None) and hasattr(
-            blocks, "get_block_ids"
-        ):
+        if (ordinary or dcp_size) and hasattr(blocks, "get_block_ids"):
             # Ordinary slots are absolute logical positions, including the
             # local prefix. Filtering hashed blocks would shift the suffix.
             block_ids = blocks.get_block_ids()
@@ -12749,26 +12689,6 @@ class LMCacheConnectorV1Impl:
             token_ids = _apply_mm_hashes(token_ids, mm_hashes, mm_positions)
         latent_slots = []
         dcp_load = None
-        if on_device_offset is not None:
-            span = self._block_size * (dcp_size or 1)
-            origin = getattr(self, "_dsa_dcp_live_origin", 0) if dcp_size else 0
-            shift = (
-                0
-                if origin
-                else max(
-                    0, cdiv(self._dsa_scratch_capacity, span) * span - on_device_offset
-                )
-            )
-            load_spec.dsa_preload_shift = shift
-            first = origin + (on_device_offset + shift) // span
-            last = origin + cdiv(len(token_ids) + shift, span)
-            pages = latent_block_ids[first:last]
-            if len(pages) != last - first or not pages or pages[0] <= 0 or any(
-                page != pages[0] + i for i, page in enumerate(pages)
-            ):
-                raise ValueError("Incomplete physical Group-0 preload reservation")
-            load_spec.dsa_preload_base_block = pages[0]
-            load_spec.dsa_preload_world_size = dcp_size or 1
         if ordinary or resident:
             latent_count = cdiv(len(token_ids), self._block_size * (dcp_size or 1))
             if len(latent_block_ids) < latent_count:
@@ -12798,8 +12718,6 @@ class LMCacheConnectorV1Impl:
             validation_blocks = {}
             self._dsa_cold_indexer_block_ids = validation_blocks
         validation_blocks[request.request_id] = set(indexer_block_ids)
-        if on_device_offset is not None:
-            validation_blocks[request.request_id].update(pages)
         if dcp_load is not None:
             validation_blocks[request.request_id].update(dcp_load.block_ids)
         if ordinary:
@@ -13074,7 +12992,7 @@ class LMCacheConnectorV1Impl:
 
     def _should_decode_window_save(self, tracker: RequestTracker) -> bool:
         window_size = getattr(self, "_decode_window_save_window_size", 0)
-        if window_size <= 0 or getattr(tracker, "dsa_preload_offset", None) is not None:
+        if window_size <= 0:
             return False
         if self.kv_role == "kv_consumer":
             return False
@@ -13623,9 +13541,6 @@ class LMCacheConnectorV1Impl:
                     load_spec.dsa_current_released_frontier
                 )
             if cold_compact_resume:
-                request_tracker.dsa_preload_offset = getattr(
-                    load_spec, "dsa_preload_offset", None
-                )
                 remap_frontier = int(
                     load_spec.dsa_remap_frontier
                     if load_spec.dsa_remap_frontier is not None
@@ -14274,7 +14189,6 @@ class LMCacheConnectorV1Impl:
             new_block_ids_by_bank=new_block_ids_by_bank,
             new_block_allocation_mode=new_block_allocation_mode,
         )
-        tracker.dsa_preload_offset = getattr(spec, "dsa_preload_offset", None)
         frontier = int(spec.dsa_remap_frontier)
         tracker.dsa_nonresident_frontier = max(
             tracker.dsa_nonresident_frontier, frontier

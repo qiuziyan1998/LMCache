@@ -846,58 +846,6 @@ def test_dcp_dense_selection_covers_exact_prefix_and_partial_tail(definitions, d
     assert seen == set(mask.nonzero().flatten().tolist())
 
 
-@pytest.mark.parametrize(
-    "start,end,shift",
-    [(0, 1, 8192), (7808, 16000, 0), (7808, 16000, 384), (8211, 16403, 0)],
-)
-@pytest.mark.parametrize("world", [1, 4])
-def test_preload_rows_match_attention_page_lookup(start, end, shift, world):
-    if world > 1:
-        shift = 0  # DCP already shifts the entire live table.
-    block, base = 128, 201
-    all_ids = []
-    for rank in range(world):
-        ids, slots = worker.preload_rows(start, end, block, world, rank, base, shift)
-        want = [i for i in range(start, end) if i // block % world == rank]
-        assert ids.tolist() == want
-        span = block * world
-        assert slots.tolist() == [
-            (base + (i + shift) // span - (start + shift) // span) * block
-            + (i + shift) % block
-            for i in want
-        ]
-        all_ids.extend(want)
-    assert sorted(all_ids) == list(range(start, end))
-
-
-def test_cold_preload_sends_only_suffix_on_each_latent_layer(definitions):
-    adapter, plan, _, _ = setup(definitions)
-    adapter._block_size = 2
-    plan["request"].load_spec.dsa_preload_offset = 2
-    plan["request"].load_spec.dsa_preload_base_block = 11
-    plan["request"].load_spec.dsa_preload_shift = 1
-    worker.submit_prepare(adapter, plan)
-    state = worker.run_cold(adapter, plan, None, complete())
-    try:
-        payloads = [
-            (ids.tolist(), slots.tolist(), counts.tolist())
-            for group, (
-                ids,
-                _,
-                slots,
-                counts,
-            ) in adapter.lmcache_engine.gpu_connector.payloads
-            if group == 0
-        ]
-        assert payloads == [([2, 3, 4], [23, 24, 25], [3])] * len(
-            state.prepared_sparse_sources[0].layers
-        )
-        assert state.indexer_npu_resident
-        assert state.prepared_sparse_sources[0].owner_lease.is_valid()
-    finally:
-        worker.release_sources(state, adapter.lmcache_engine)
-
-
 def test_constructor_failure_is_broadcast_to_every_rank(definitions):
     queue = Queue()
     first, plan, _, _ = setup(definitions, queue=queue)
