@@ -105,7 +105,8 @@ def test_dcp_resident_admission_bounds_growth_and_preserves_policy(
 
 
 @pytest.mark.parametrize("reserved,length", [(0, n) for n in (2, 127, 128, 129, 280, 1025, 4095, 4096, 4097)]
-                         + [(8192, 8192), (8192, 8193)])
+                         + [(8192, 8192), (8192, 8193), (24576, 16384),
+                            (24576, 24576), (24576, 24577), (24576, 120000)])
 @pytest.mark.parametrize("role", [None, "sender", "receiver"])
 @pytest.mark.parametrize("capable", [False, True])
 def test_short_full_hit_uses_resident_cold_admission(reserved, length, role, capable):
@@ -147,8 +148,11 @@ def test_short_full_hit_uses_resident_cold_admission(reserved, length, role, cap
         assert spec.dsa_committed_end == length
         assert spec.dsa_remap_frontier == spec.dsa_release_frontier == 0
         assert spec.dsa_cold_resume_computed_end == length - 1
-    elif length <= 4096:
+    elif length <= max(4096, reserved):
         assert not getattr(spec, "dsa_cold_compact_load", False)
+    else:
+        assert spec.dsa_cold_compact_load
+        assert spec.dsa_remap_frontier == length - 1
 
 
 @pytest.fixture

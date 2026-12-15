@@ -5259,7 +5259,13 @@ class LMCacheConnectorV1Impl:
         policy_threshold = int(
             getattr(self, "_dsa_kv_policy_threshold", 0) or 0
         )
-        release_gate = max(self._dsa_scratch_capacity, policy_threshold)
+        # Local cold admission restores every row inside the protected prefix.
+        # The allocator keeps all these pages, including the fixed window.
+        release_gate = max(
+            self._dsa_scratch_capacity,
+            getattr(self, "_local_resident_prefix_tokens", 0),
+            policy_threshold,
+        )
         if committed_end <= release_gate or not sparse_kv_managed(
             tracker, policy_threshold
         ):
@@ -12485,6 +12491,9 @@ class LMCacheConnectorV1Impl:
             and self._dsa_scratch_capacity > 0
             and num_external_hit_tokens > 0
         )
+        local_capacity = max(
+            self._dsa_scratch_capacity, getattr(self, "_local_resident_prefix_tokens", 0)
+        )
         resident_cold_load = (
             getattr(self, "_resident_cold_load_enabled", False)
             and (
@@ -12496,9 +12505,7 @@ class LMCacheConnectorV1Impl:
                 )
             )
             and (
-                1 < num_external_hit_tokens <= max(
-                    self._dsa_scratch_capacity, getattr(self, "_local_resident_prefix_tokens", 0)
-                )
+                1 < num_external_hit_tokens <= local_capacity
                 or (
                     getattr(self, "_dsa_dcp_cold_geometry", None) is not None
                     and self._dsa_dcp_cold_geometry.fits(
@@ -12531,7 +12538,7 @@ class LMCacheConnectorV1Impl:
             )
             # Bounded D prefixes restore both groups into resident slots and
             # use a zero remap frontier. Other prefixes keep compact scratch.
-            and (resident_cold_load or compact_remap_frontier >= self._dsa_scratch_capacity)
+            and (resident_cold_load or compact_remap_frontier >= local_capacity)
             # Preserve policy-controlled dense loading beyond the bounded
             # resident-prefix range; do not compact those requests implicitly.
             and (resident_cold_load or num_external_hit_tokens > getattr(
@@ -13632,6 +13639,13 @@ class LMCacheConnectorV1Impl:
                     meta.add_request(req_meta)
             return meta
 
+        # Match the local cold-load and release gates on every later step.
+        # A positive nonresident frontier still takes precedence on resume.
+        resident_limit = max(
+            getattr(self, "_dsa_kv_policy_threshold", 0),
+            getattr(self, "_local_resident_prefix_tokens", 0),
+        )
+        release_gate = max(getattr(self, "_dsa_scratch_capacity", 0), resident_limit)
         for i, req_id in enumerate(cached_reqs.req_ids):
             request_tracker = self._request_trackers[req_id]
             num_new_tokens = scheduler_output.num_scheduled_tokens[req_id]
@@ -13815,9 +13829,7 @@ class LMCacheConnectorV1Impl:
                     or hasattr(request_tracker, "sparse_remap_frontier")
                 )
             )
-            if is_sparse_decode and not sparse_kv_managed(
-                request_tracker, getattr(self, "_dsa_kv_policy_threshold", 0)
-            ):
+            if is_sparse_decode and not sparse_kv_managed(request_tracker, resident_limit):
                 # On the first subsequent managed step send real IDs and
                 # current destinations, even if the old prefix length recurs.
                 request_tracker.sparse_meta_frontier = None
@@ -13865,15 +13877,7 @@ class LMCacheConnectorV1Impl:
                     // self._lmcache_chunk_size
                     * self._lmcache_chunk_size
                 )
-                dsa_release_frontier = (
-                    committed_end
-                    if committed_end
-                    > max(
-                        self._dsa_scratch_capacity,
-                        getattr(self, "_dsa_kv_policy_threshold", 0),
-                    )
-                    else 0
-                )
+                dsa_release_frontier = committed_end if committed_end > release_gate else 0
                 dsa_remap_frontier = getattr(
                     request_tracker, "sparse_remap_frontier", None
                 )

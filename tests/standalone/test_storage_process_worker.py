@@ -143,6 +143,7 @@ def scheduler_metadata_api() -> tuple[Path, dict[str, Any]]:
      (4, "persisted_decode", False), (8, "persisted_long_decode", False),
      (8, "persisted_decode", True), (1, "persisted_decode", False),
      (1, "persisted_logged_decode", False), (1, "persisted_aligned_decode", False),
+     (1, "persisted_fixed_short", False), (1, "persisted_fixed_long", False),
      (1, "persisted_resident_decode", False), (4, "persisted_resident_decode", False),
      (4, "compact_below_threshold", True)],
 )
@@ -156,11 +157,14 @@ def test_dcp_scheduler_metadata_follows_the_allocated_layout(
     resident = phase == "resident_resume"
     persisted = phase.startswith("persisted_")
     at_threshold = phase == "persisted_resident_decode"
+    local_fixed = phase in ("persisted_fixed_short", "persisted_fixed_long")
+    protected = phase == "persisted_fixed_short"
     prompt_len = {
         "resident_resume": 257, "long_decode": 16385,
         "persisted_decode": 16385, "persisted_long_decode": 49153,
         "persisted_logged_decode": 11577,
         "persisted_aligned_decode": 16384,
+        "persisted_fixed_short": 16384, "persisted_fixed_long": 120000,
     }.get(phase, 6145)
     prompt = list(range(prompt_len))
     first = phase in ("miss", "resume", "resident_resume")
@@ -189,7 +193,8 @@ def test_dcp_scheduler_metadata_follows_the_allocated_layout(
                   decoder_storage_mode=storage_mode),
         kv_role="kv_both" if persisted else "kv_consumer", force_skip_save=False,
         enable_sparse_attention=True, _dsa_dcp_size=world if world > 1 else None,
-        _dsa_scratch_capacity=4096,
+        _dsa_scratch_capacity=8192 if local_fixed else 4096,
+        _local_resident_prefix_tokens=24576 if local_fixed else 0,
         _dsa_kv_policy_threshold=(
             end if at_threshold or phase == "compact_below_threshold" else 0
         ),
@@ -300,7 +305,7 @@ def test_dcp_scheduler_metadata_follows_the_allocated_layout(
                 else route_ns["StagedSFAQueryProfile"].SPEC_FIXED
             )
         release_expected = (
-            prompt_len // 1024 * 1024 if (compact or world == 1) and not at_threshold
+            prompt_len // 1024 * 1024 if (compact or world == 1) and not (at_threshold or protected)
             else 0
         )
         assert tracker.dsa_current_released_frontier == release_expected
@@ -310,7 +315,7 @@ def test_dcp_scheduler_metadata_follows_the_allocated_layout(
             {"r": release_expected} if release_expected else {}
         )
         assert decision.frontiers == (release_expected,)
-    if world == 1 and at_threshold:
+    if world == 1 and (at_threshold or protected):
         assert decision.reason == route_ns["StagedSFARouteReason"].ELIGIBLE
         assert result.is_sparse_decode and result.load_spec.dsa_full_resident
         assert not result.load_spec.can_load
@@ -332,6 +337,12 @@ def test_dcp_scheduler_metadata_follows_the_allocated_layout(
             ),
             num_scheduled_tokens={"r": 1},
         )).requests[0]
+        if protected:
+            assert following.is_sparse_decode and following.load_spec.dsa_full_resident
+            assert following.load_spec.dsa_remap_frontier == 0
+            assert following.load_spec.dsa_release_frontier is None
+            assert not following.token_ids
+            return
         assert following.is_sparse_decode and following.load_spec.can_load
         assert not following.load_spec.dsa_full_resident
         assert following.retrieve_token_count() == (
