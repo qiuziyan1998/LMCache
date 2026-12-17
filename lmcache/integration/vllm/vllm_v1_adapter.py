@@ -2679,7 +2679,7 @@ class LMCacheConnectorV1Impl:
             (1 + max(int(getattr(vllm_config, "num_speculative_tokens", 0)), 0))
             * dsa_topk
         )
-        if dsa_topk and os.getenv("VLLM_ASCEND_SFA_PREFETCH_TYPE") == "3":
+        if dsa_topk and os.getenv("VLLM_ASCEND_SFA_PREFETCH_TYPE") in ("3", "4"):
             from vllm.v1.core.dsa_shared_pool import dsa_scratch_tokens
 
             self._dsa_scratch_capacity = dsa_scratch_tokens(self._dsa_scratch_capacity)
